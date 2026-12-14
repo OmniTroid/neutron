@@ -12,6 +12,8 @@
 # Compatibility Framework capability (com.apple.developer.cross-architecture-support): macOS only loads the arm64
 # loader with that entitlement. Signs with the "Developer ID Application" certificate of $NEUTRON_TEAM_ID (ad-hoc
 # otherwise) and notarizes with NEUTRON_NOTARIZE=1 as bundle-app.sh does, then writes build/<name>.zip.
+# PACK_KEEP_LOADER=1 instead keeps a runtime's already signed arm64 loader (wine.app with its own embedded profile,
+# e.g. Bridgeplay's engine) exactly as it is; the entitlement then belongs to that loader's team, not to yours.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -35,7 +37,12 @@ LOADER=$(find "$WINE/lib/wine" -maxdepth 2 -type d -name wine.app | head -1)
 [ -n "$LOADER" ] || { echo "the runtime has no wine.app loader (lib/wine/*-unix/wine.app)" >&2; exit 1; }
 ARM64=false
 case $LOADER in */aarch64-unix/*) ARM64=true ;; esac
-if $ARM64 && [ -z "${PACK_PROFILE:-}" ]; then
+KEEP_LOADER=false
+if $ARM64 && [ "${PACK_KEEP_LOADER:-}" = 1 ]; then
+    codesign --verify --strict "$LOADER" || { echo "PACK_KEEP_LOADER=1 but $LOADER has no valid signature" >&2; exit 1; }
+    [ -f "$LOADER/Contents/embedded.provisionprofile" ] || { echo "PACK_KEEP_LOADER=1 but $LOADER has no embedded profile" >&2; exit 1; }
+    KEEP_LOADER=true
+elif $ARM64 && [ -z "${PACK_PROFILE:-}" ]; then
     echo "an arm64 runtime needs PACK_PROFILE, a provisioning profile with the cross-architecture entitlement" >&2
     exit 1
 fi
@@ -80,6 +87,12 @@ if [ ! -f "$PFX/.ready" ]; then
 fi
 export WINEPREFIX="$PFX" WINEDEBUG=${WINEDEBUG:--all} WINEDLLOVERRIDES=${WINEDLLOVERRIDES:-mscoree,mshtml=;winemenubuilder.exe=d}
 export DYLD_FALLBACK_LIBRARY_PATH="$RES/wine/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+if [ -d "$RES/wine/lib/wine/aarch64-unix" ]; then
+    # arm64 Wine: x86 Windows code runs through FEX; settings as in Bridgeplay's launcher
+    export WINELOADER="$RES/wine/lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine"
+    [ -x "$RES/wine/bin/wineserver-arm64" ] && export WINESERVER="$RES/wine/bin/wineserver-arm64"
+    export FEX_HARDWARE_TSO=${FEX_HARDWARE_TSO:-1} FEX_X87REDUCEDPRECISION=${FEX_X87REDUCEDPRECISION:-1}
+fi
 cd "$PFX/drive_c/$(dirname "$PROGRAM")" || exit 1
 "$RES/wine/bin/wine" "$(basename "$PROGRAM")" "$@"
 rc=$?
@@ -143,19 +156,23 @@ fi
 SIGN=("${SIGN_PLAIN[@]}" --entitlements "$ENTITLEMENTS")
 
 # inside-out: every nested Mach-O, the loader app, the launcher, then the app
+LOADER_IN_APP="$RES/wine/${LOADER#"$WINE"/}"
 find "$RES" -type f -print0 | while IFS= read -r -d '' file; do
+    $KEEP_LOADER && case $file in "$LOADER_IN_APP"/*) continue ;; esac
     if file -b "$file" | grep -q "Mach-O"; then
         "${SIGN[@]}" "$file" 2>&1 | grep -v "replacing existing signature" || true
     fi
 done
-if $ARM64; then
+if $KEEP_LOADER; then
+    codesign --verify --strict "$LOADER_IN_APP"
+    echo "kept the loader's own signature: $(codesign -dv "$LOADER_IN_APP" 2>&1 | grep -E '^(Identifier|TeamIdentifier)=' | tr '\n' ' ')"
+elif $ARM64; then
     # the arm64 loader runs only with the cross-architecture entitlement, granted by the embedded profile
     LOADER_ENTITLEMENTS=$(mktemp -t pack-loader).plist
     cp "$ENTITLEMENTS" "$LOADER_ENTITLEMENTS"
     /usr/libexec/PlistBuddy -c "Add :com.apple.developer.cross-architecture-support bool true" \
         -c "Add :com.apple.application-identifier string $TEAM_ID.$LOADER_ID" \
         -c "Add :com.apple.developer.team-identifier string $TEAM_ID" "$LOADER_ENTITLEMENTS"
-    LOADER_IN_APP="$RES/wine/${LOADER#"$WINE"/}"
     cp "$PACK_PROFILE" "$LOADER_IN_APP/Contents/embedded.provisionprofile"
     /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $LOADER_ID" "$LOADER_IN_APP/Contents/Info.plist"
     "${SIGN_PLAIN[@]}" --entitlements "$LOADER_ENTITLEMENTS" "$LOADER_IN_APP/Contents/MacOS/wine"
