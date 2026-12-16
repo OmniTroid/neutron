@@ -54,6 +54,17 @@ rm -rf "$RES/wine/include" "$RES/wine/share/man"
 ditto "$PREFIX" "$RES/prefix-template"
 # absolute links (z: -> /) break the seal; the launcher recreates the drives
 rm -rf "$RES/prefix-template/dosdevices" "$RES/prefix-template/.update-timestamp.lock"
+# absolute links (the user folders -> /Users/<name>/Documents etc.) would point into another home and make codesign
+# follow them into protected folders: keep them as empty folders, relinked to this user's home on first launch
+touch "$RES/prefix-template/.template-links"
+find "$RES/prefix-template" -type l -print0 | while IFS= read -r -d '' link; do
+    target=$(readlink "$link")
+    case $target in /*) ;; *) continue ;; esac
+    rm "$link" && mkdir -p "$link"
+    case $target in /Users/*/?*|/home/*/?*)
+        printf '%s\t%s\n' "${link#"$RES/prefix-template/"}" "${target#/*/*/}" >> "$RES/prefix-template/.template-links" ;;
+    esac
+done
 # the user it was installed as, renamed to the Mac user on first launch
 for user in "$RES/prefix-template/drive_c/users/"*; do
     [ -d "$user" ] && [ ! -L "$user" ] && [ "${user##*/}" != Public ] && { echo "${user##*/}" > "$RES/prefix-template/.template-user"; break; }
@@ -75,6 +86,10 @@ echo "=== $(date) start, $(uname -m), macOS $(sw_vers -productVersion)"
 if [ ! -f "$PFX/.ready" ]; then
     rm -rf "$PFX.partial"
     /usr/bin/ditto "$RES/prefix-template" "$PFX.partial" || exit 1
+    # user folders that pointed into the installing user's home point into this user's home
+    while IFS=$'\t' read -r rel target; do
+        [ -n "$rel" ] && [ -d "$HOME/$target" ] && rmdir "$PFX.partial/$rel" 2>/dev/null && ln -s "$HOME/$target" "$PFX.partial/$rel"
+    done < "$PFX.partial/.template-links"
     # the prefix was installed as another user; give the profile this user's name and keep the old one as a link
     TU=$(cat "$RES/prefix-template/.template-user")
     if [ -n "$TU" ] && [ "$TU" != "$ME" ] && [ ! -e "$PFX.partial/drive_c/users/$ME" ]; then
@@ -110,6 +125,7 @@ cat > "$LAUNCHER_SRC" <<'EOF'
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
     char exe[PATH_MAX], real[PATH_MAX], script[PATH_MAX];
